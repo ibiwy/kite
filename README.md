@@ -4,13 +4,13 @@
   <p><strong>Лёгкий десктопный клиент для <code>sing-box</code> на Linux с дизайном Material You</strong></p>
 
   <p>
-    <a href="https://github.com">
-      <img src="https://shields.io" alt="Release" />
+    <a href="https://github.comibiwy/kite/releases/latest">
+      <img src="https://shields.io/github/v/release/ibiwy/kite?style=flat-square&color=A8C7FA" alt="Release" />
     </a>
-    <img src="https://shields.io" alt="Tauri v2" />
-    <img src="https://shields.io" alt="Rust" />
-    <img src="https://shields.io" alt="sing-box" />
-    <img src="https://shields.io" alt="Wayland Ready" />
+    <img src="https://shields.io/badge/Tauri-v2-24C8D8?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
+    <img src="https://shields.io/badge/Rust-Backend-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
+    <img src="https://shields.io/badge/sing--box-1.13%2B-4CAF50?style=flat-square" alt="sing-box" />
+    <img src="https://shields.io/badge/Wayland-Ready-orange?style=flat-square" alt="Wayland Ready" />
   </p>
 </div>
 
@@ -58,7 +58,7 @@
   ```
 
 ### 2. Скачивание релиза
-Перейди на страницу [Releases](https://github.com) и скачай подходящий файл под свой дистрибутив (`.AppImage`, `.deb`, `.rpm` или готовый бинарник `kite-linux-x86_64`).
+Перейди на страницу [Releases](https://github.comibiwy/kite/releases/latest) и скачай подходящий файл под свой дистрибутив (`.AppImage`, `.deb`, `.rpm` или готовый бинарник `kite-linux-x86_64`).
 
 Для запуска бинарника или AppImage:
 ```bash
@@ -80,7 +80,8 @@ chmod +x kite-linux-x86_64
 Убедись, что установлены `rustup`, `nodejs`, `npm` и зависимости Tauri v2 для Linux:
 
 ```bash
-git clone https://github.com
+git clone https://github.comibiwy/kite.git
+
 cd kite
 npm install
 npm run tauri build
