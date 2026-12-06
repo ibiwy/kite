@@ -43,6 +43,7 @@ type AppSettings = {
   mixedPort: number;
   tunStack: TunStack;
   autoConnect: boolean;
+  autoUpdateSubscriptions: boolean;
   lastServerId?: string | null;
   lastMode?: ProxyMode | null;
 };
@@ -54,6 +55,7 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   mixedPort: 2080,
   tunStack: "gvisor",
   autoConnect: false,
+  autoUpdateSubscriptions: true,
   lastServerId: null,
   lastMode: "system",
 };
@@ -1423,9 +1425,13 @@ function SettingsScreen({
   notice,
   palette,
   isConnected,
+  tunCapabilityGranted,
+  grantingTun,
   onChange,
   onSave,
   onRefreshPalette,
+  onGrantTunCapabilities,
+  onRefreshTunCapability,
 }: {
   settings: AppSettings;
   loading: boolean;
@@ -1434,9 +1440,13 @@ function SettingsScreen({
   notice: string | null;
   palette: PalettePayload | null;
   isConnected: boolean;
+  tunCapabilityGranted: boolean | null;
+  grantingTun: boolean;
   onChange: (next: AppSettings) => void;
   onSave: () => void;
   onRefreshPalette: () => void;
+  onGrantTunCapabilities: () => void;
+  onRefreshTunCapability: () => void;
 }) {
   const modeOptions: { id: ThemeMode; label: string }[] = [
     { id: "dark", label: "Тёмная" },
@@ -1655,6 +1665,61 @@ function SettingsScreen({
               />
             </div>
 
+            <div className="mt-4 flex items-center justify-between gap-4 rounded-2xl bg-surface-container-high px-4 py-4">
+              <div>
+                <p className="text-sm font-medium text-on-surface">Автообновление подписок (каждые 3 часа)</p>
+                <p className="mt-1 text-sm text-on-surface-variant">
+                  Пока Kite запущен, подписки будут обновляться в фоне. Можно обновить вручную из трея.
+                </p>
+              </div>
+              <Switch
+                checked={settings.autoUpdateSubscriptions}
+                onChange={(v) => onChange({ ...settings, autoUpdateSubscriptions: v })}
+              />
+            </div>
+
+            <div className="mt-4 rounded-2xl bg-surface-container-high px-4 py-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-on-surface">Права TUN (cap_net_admin)</p>
+                  <p className="mt-1 text-sm text-on-surface-variant">
+                    Если права выданы для <span className="font-mono text-[12px]">/usr/bin/sing-box</span>, режим TUN запускается без пароля (без pkexec).
+                    Выдача прав выполняется один раз через системное окно polkit.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={onRefreshTunCapability}
+                    className="inline-flex items-center gap-2 rounded-full bg-surface-container px-3 py-2 text-sm font-medium text-on-surface-variant ring-1 ring-outline-variant/20 transition-colors hover:bg-surface-bright hover:text-on-surface"
+                    title="Проверить статус прав"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    Проверить
+                  </button>
+                  {tunCapabilityGranted ? (
+                    <span className="inline-flex items-center gap-2 rounded-full bg-success-container/50 px-4 py-2 text-sm font-medium text-success ring-1 ring-success/20">
+                      <CheckCircle2 className="h-4 w-4" />
+                      Права TUN активны (без пароля)
+                    </span>
+                  ) : (
+                    <button
+                      onClick={onGrantTunCapabilities}
+                      disabled={grantingTun}
+                      className="inline-flex items-center gap-2 rounded-full bg-primary px-4 py-2.5 text-sm font-semibold text-on-primary transition-colors hover:brightness-110 disabled:opacity-60"
+                    >
+                      {grantingTun ? <Loader2 className="h-4 w-4 animate-spin" /> : <Power className="h-4 w-4" />}
+                      {grantingTun ? "Выдаём права..." : "Выдать права TUN (без пароля)"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {tunCapabilityGranted === false && (
+                <p className="mt-3 text-xs text-on-surface-variant">
+                  Сейчас при запуске TUN Kite будет использовать pkexec как запасной вариант (с запросом пароля).
+                </p>
+              )}
+            </div>
+
             {isConnected && (
               <p className="mt-4 text-xs text-on-surface-variant">
                 VPN сейчас подключён. Изменения порта/стека применятся при следующем подключении.
@@ -1855,6 +1920,8 @@ export default function App() {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [palette, setPalette] = useState<PalettePayload | null>(null);
+  const [tunCapabilityGranted, setTunCapabilityGranted] = useState<boolean | null>(null);
+  const [grantingTun, setGrantingTun] = useState(false);
 
   const appendLog = (entry: Omit<LogEntry, "id">) => {
     setLogs((prev) => {
@@ -1920,13 +1987,15 @@ export default function App() {
     (async () => {
       setSettingsLoading(true);
       try {
-        const [s, p] = await Promise.all([
+        const [s, p, tunCap] = await Promise.all([
           invoke<AppSettings>("get_settings"),
           invoke<PalettePayload>("get_system_palette").catch(() => null),
+          invoke<boolean>("get_tun_capability_status").catch(() => false),
         ]);
         if (cancelled) return;
         setAppSettings(s);
         setPalette(p);
+        setTunCapabilityGranted(Boolean(tunCap));
         applyTheme({
           source: s.themeSource,
           seedColor: s.seedColor,
@@ -1975,6 +2044,48 @@ export default function App() {
       unlisten = off;
     })();
     return () => { cancelled = true; if (unlisten) unlisten(); };
+  }, []);
+
+  // Sync with tray actions / background updates
+  useEffect(() => {
+    let cancelled = false;
+    const unsubs: Array<() => void> = [];
+    (async () => {
+      const offStatus = await listen<{ connected: boolean; serverId?: string | null; serverName?: string | null; mode?: string | null }>(
+        "vpn-status-changed",
+        (event) => {
+          const p = event.payload;
+          if (p.connected) {
+            setConnectionState("connected");
+            setConnectedServerId(p.serverId ?? null);
+            if (p.mode === "tun" || p.mode === "system") setConnectedMode(p.mode);
+          } else {
+            setConnectionState("disconnected");
+            setConnectedServerId(null);
+            if (p.mode === "tun" || p.mode === "system") setConnectedMode(p.mode);
+          }
+        },
+      );
+      if (cancelled) { offStatus(); return; }
+      unsubs.push(offStatus);
+
+      const offStore = await listen<StoreSnapshot>("store-updated", (event) => {
+        if (event.payload && Array.isArray(event.payload.servers)) {
+          setSnapshot(event.payload);
+        }
+      });
+      if (cancelled) { offStore(); return; }
+      unsubs.push(offStore);
+
+      const offRoutes = await listen<RouteSettings>("route-settings-changed", (event) => {
+        if (event.payload && event.payload.mode) {
+          setRouteSettings(event.payload);
+        }
+      });
+      if (cancelled) { offRoutes(); return; }
+      unsubs.push(offRoutes);
+    })();
+    return () => { cancelled = true; for (const u of unsubs) u(); };
   }, []);
 
   useEffect(() => {
@@ -2175,6 +2286,36 @@ export default function App() {
     }
   };
 
+  const handleGrantTunCapabilities = async () => {
+    setGrantingTun(true);
+    setSettingsError(null);
+    setSettingsNotice(null);
+    try {
+      const granted = await invoke<boolean>("grant_tun_capabilities");
+      setTunCapabilityGranted(granted);
+      setSettingsNotice(
+        granted
+          ? "Права cap_net_admin выданы для /usr/bin/sing-box. Режим TUN теперь запускается без пароля."
+          : "Команда выполнена, но права не обнаружены. Проверьте пакет sing-box и повторите попытку.",
+      );
+    } catch (err) {
+      setSettingsError(friendlyError(err));
+    } finally {
+      setGrantingTun(false);
+    }
+  };
+
+  const handleRefreshTunCapability = async () => {
+    try {
+      const granted = await invoke<boolean>("get_tun_capability_status");
+      setTunCapabilityGranted(granted);
+      setSettingsNotice(granted ? "Права TUN активны." : "Права TUN не выданы.");
+      setSettingsError(null);
+    } catch (err) {
+      setSettingsError(friendlyError(err));
+    }
+  };
+
   const handleRefreshPalette = async () => {
     try {
       const p = await invoke<PalettePayload>("get_system_palette");
@@ -2305,6 +2446,8 @@ export default function App() {
               notice={settingsNotice}
               palette={palette}
               isConnected={connectionState === "connected"}
+              tunCapabilityGranted={tunCapabilityGranted}
+              grantingTun={grantingTun}
               onChange={(next) => {
                 setSettingsError(null);
                 setSettingsNotice(null);
@@ -2312,6 +2455,8 @@ export default function App() {
               }}
               onSave={() => void handleSaveSettings()}
               onRefreshPalette={() => void handleRefreshPalette()}
+              onGrantTunCapabilities={() => void handleGrantTunCapabilities()}
+              onRefreshTunCapability={() => void handleRefreshTunCapability()}
             />
           )}
         </div>

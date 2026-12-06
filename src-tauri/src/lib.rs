@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, Manager};
-use tauri::menu::{Menu, MenuItem};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -148,11 +149,15 @@ pub struct AppSettings {
     pub mixed_port: u16,
     pub tun_stack: TunStackSetting,
     pub auto_connect: bool,
+    #[serde(default = "default_auto_update_subscriptions")]
+    pub auto_update_subscriptions: bool,
     #[serde(default)]
     pub last_server_id: Option<String>,
     #[serde(default)]
     pub last_mode: Option<String>,
 }
+
+fn default_auto_update_subscriptions() -> bool { true }
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -163,6 +168,7 @@ impl Default for AppSettings {
             mixed_port: 2080,
             tun_stack: TunStackSetting::Gvisor,
             auto_connect: false,
+            auto_update_subscriptions: true,
             last_server_id: None,
             last_mode: None,
         }
@@ -2230,6 +2236,59 @@ struct RuntimeState {
 #[derive(Clone, Default)]
 struct SingBoxState(Arc<Mutex<RuntimeState>>);
 
+#[derive(Clone)]
+struct TrayState {
+    allow_exit: Arc<AtomicBool>,
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        Self { allow_exit: Arc::new(AtomicBool::new(false)) }
+    }
+}
+
+impl TrayState {
+    fn request_exit(&self) {
+        self.allow_exit.store(true, Ordering::SeqCst);
+    }
+    fn is_exit_allowed(&self) -> bool {
+        self.allow_exit.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VpnStatusPayload {
+    connected: bool,
+    server_id: Option<String>,
+    server_name: Option<String>,
+    mode: Option<String>,
+}
+
+fn mode_label(mode: &str) -> &str {
+    match mode {
+        "tun" => "TUN",
+        "system" => "Системный прокси",
+        _ => mode,
+    }
+}
+
+fn routing_label(mode: &RoutingMode) -> &str {
+    match mode {
+        RoutingMode::AllProxy => "Весь трафик",
+        RoutingMode::BypassRu => "Обход РФ и локальных сетей",
+        RoutingMode::OnlyListProxy => "Только список через VPN",
+    }
+}
+
+fn short_server_name(name: &str, max: usize) -> String {
+    let s = name.trim();
+    if s.chars().count() <= max { return s.to_string(); }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 fn emit_log(app: &tauri::AppHandle, level: &str, source: &str, message: impl Into<String>) {
     let payload = LogEvent {
         ts: now_ts(),
@@ -2414,12 +2473,61 @@ fn spawn_log_reader(app: tauri::AppHandle, reader: impl tokio::io::AsyncRead + U
     });
 }
 
-async fn fetch_subscription_body(url: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
+fn detect_default_interface_linux() -> Option<String> {
+    // Read /proc/net/route and pick the interface for the default route (destination 00000000).
+    // Choose the one with the smallest metric if multiple exist.
+    let data = fs::read_to_string("/proc/net/route").ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for line in data.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 11 { continue; }
+        let iface = cols[0];
+        let destination = cols[1];
+        let flags = u16::from_str_radix(cols[3], 16).unwrap_or(0);
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        // Default route: destination 0.0.0.0 and route is up+gateway (flags & 2 == U, & 2? actually U=1, G=2)
+        if destination != "00000000" { continue; }
+        if flags & 0x1 == 0 { continue; } // not UP
+        // Skip common VPN/tunnel interface names
+        let il = iface.to_lowercase();
+        if il.starts_with("kite") || il.starts_with("tun") || il.starts_with("tap")
+            || il.starts_with("wg") || il.starts_with("utun") || il.starts_with("sing")
+        {
+            continue;
+        }
+        let dominated = best.as_ref().map(|(m, _)| *m <= metric).unwrap_or(false);
+        if !dominated {
+            best = Some((metric, iface.to_string()));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+fn build_direct_reqwest_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .user_agent("Kite/0.1")
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+
+    // When TUN (kite0) is active, some subscription hosts may only be reachable
+    // via the user's real (RU/direct) IP and block VPN egress. Bind requests to the
+    // physical default interface so manual/background refresh works while TUN is up.
+    // (Same intent as check_ping bypassing TUN; no_proxy() alone is not enough for TUN.)
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(iface) = detect_default_interface_linux() {
+            // Keep a simple log-free path here (called from multiple contexts).
+            // On Linux, reqwest uses SO_BINDTODEVICE under the hood.
+            builder = builder.interface(&iface);
+        }
+    }
+
+    builder
         .build()
-        .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))?;
+        .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))
+}
+
+async fn fetch_subscription_body(url: &str) -> Result<String, String> {
+    let client = build_direct_reqwest_client(20)?;
     let resp = client
         .get(url)
         .send()
@@ -2440,10 +2548,18 @@ async fn fetch_subscription_body(url: &str) -> Result<String, String> {
 async fn check_ping(_address: String, _port: u16) -> Result<u64, String> {
     // Measure real network latency (TTFB) via an HTTP probe.
     // This avoids false 0-2ms results when TUN intercepts direct TCP connects to the server host.
-    let client = reqwest::Client::builder()
+    // Bind to the physical default interface on Linux so the probe bypasses kite0 (TUN).
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(5))
-        .user_agent("Kite/0.1")
+        .user_agent("Kite/0.1");
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(iface) = detect_default_interface_linux() {
+            builder = builder.interface(&iface);
+        }
+    }
+    let client = builder
         .build()
         .map_err(|e| format!("Не удалось создать HTTP-клиент для ping: {e}"))?;
 
@@ -2459,6 +2575,410 @@ async fn check_ping(_address: String, _port: u16) -> Result<u64, String> {
     // Drain a small body to complete request cleanly.
     let _ = resp.bytes().await;
     Ok(elapsed)
+}
+
+fn emit_vpn_status(app: &tauri::AppHandle, connected: bool, server: Option<&Server>, mode: Option<&str>) {
+    let payload = VpnStatusPayload {
+        connected,
+        server_id: server.map(|s| s.id.clone()),
+        server_name: server.map(|s| s.name.clone()),
+        mode: mode.map(|s| s.to_string()),
+    };
+    let _ = app.emit("vpn-status-changed", payload);
+}
+
+async fn current_vpn_snapshot(state: &SingBoxState) -> VpnStatusPayload {
+    let guard = state.0.lock().await;
+    let server = guard.active_server.clone();
+    VpnStatusPayload {
+        connected: server.is_some() && guard.child.is_some(),
+        server_id: server.as_ref().map(|s| s.id.clone()),
+        server_name: server.as_ref().map(|s| s.name.clone()),
+        mode: guard.active_mode.clone(),
+    }
+}
+
+fn resolve_singbox_binary() -> String {
+    // Prefer absolute paths. If "sing-box" is ever configured as a bare name,
+    // resolve it via PATH so getcap/setcap/spawn all target the same binary.
+    let candidates = ["/usr/bin/sing-box", "/usr/local/bin/sing-box"];
+    for c in candidates {
+        if Path::new(c).is_file() {
+            return c.to_string();
+        }
+    }
+
+    // Fallback: resolve via `which`.
+    if let Ok(out) = std::process::Command::new("which").arg("sing-box").output() {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() && Path::new(&p).is_absolute() {
+                return p;
+            }
+        }
+    }
+
+    "/usr/bin/sing-box".to_string()
+}
+
+fn singbox_has_tun_capabilities() -> bool {
+    // Check file capabilities for cap_net_admin on the actual sing-box binary.
+    // IMPORTANT: use absolute path for getcap. Do NOT check /etc/polkit-1/rules.d/*
+    // from the normal user: on Arch/CachyOS that directory is mode 700 and unreadable,
+    // which would make the check always fail even after the rule was created.
+    let bin = resolve_singbox_binary();
+    let out = std::process::Command::new("/usr/bin/getcap")
+        .arg(&bin)
+        .output()
+        .or_else(|_| std::process::Command::new("getcap").arg(&bin).output());
+
+    match out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            let stderr = String::from_utf8_lossy(&o.stderr).to_lowercase();
+            stdout.contains("cap_net_admin") || stderr.contains("cap_net_admin")
+        }
+        Err(_) => false,
+    }
+}
+
+async fn refresh_all_subscriptions_core(app: &tauri::AppHandle) -> Result<StoreSnapshot, String> {
+    let mut store = load_store(app)?;
+    if store.subscriptions.is_empty() {
+        return Ok(snapshot(store));
+    }
+    let subs: Vec<Subscription> = store.subscriptions.clone();
+    let mut any_error: Option<String> = None;
+    for sub in subs {
+        let url = sub.url.clone();
+        let name = sub.name.clone();
+        let id = sub.id.clone();
+        match fetch_subscription_body(&url).await {
+            Ok(body) => {
+                let decoded = maybe_decode_subscription_payload(&body);
+                let parsed = parse_servers_from_text(&decoded, Some(&id), Some(&name));
+                let servers = dedupe_servers(parsed);
+                if let Some(idx) = store.subscriptions.iter().position(|s| s.id == id) {
+                    if servers.is_empty() {
+                        store.subscriptions[idx].last_error = Some("Не найдено поддерживаемых ссылок".to_string());
+                        store.subscriptions[idx].updated_at = now_ts();
+                        any_error = Some(format!("{}: не найдено ссылок", name));
+                    } else {
+                        store.servers.retain(|s| s.subscription_id.as_deref() != Some(&id));
+                        store.subscriptions[idx].server_count = servers.len();
+                        store.subscriptions[idx].updated_at = now_ts();
+                        store.subscriptions[idx].last_error = None;
+                        store.servers.extend(servers);
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(idx) = store.subscriptions.iter().position(|s| s.id == id) {
+                    store.subscriptions[idx].last_error = Some(e.clone());
+                    any_error = Some(format!("{}: {}", name, e));
+                }
+            }
+        }
+    }
+    // update counts
+    for sub in &mut store.subscriptions {
+        sub.server_count = store.servers.iter().filter(|s| s.subscription_id.as_deref() == Some(&sub.id)).count();
+    }
+    save_store(app, &store)?;
+    let snap = snapshot(store);
+    let _ = app.emit("store-updated", snap.clone());
+    if let Some(e) = any_error {
+        emit_log(app, "WARN", "app", format!("Обновление подписок завершено с ошибками: {e}"));
+    } else {
+        emit_log(app, "INFO", "app", "Подписки обновлены");
+    }
+    Ok(snap)
+}
+
+fn set_tray_tooltip(app: &tauri::AppHandle, connected: bool, server_name: Option<&str>) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let tip = if connected {
+            format!("Kite — подключено{}", server_name.map(|n| format!(" · {}", short_server_name(n, 40))).unwrap_or_default())
+        } else {
+            "Kite — отключено".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+async fn rebuild_tray_menu(app: &tauri::AppHandle) -> Result<(), String> {
+    let store = load_store(app).unwrap_or_default();
+    let routes = load_route_settings(app).unwrap_or_default();
+    let settings = load_settings(app).unwrap_or_default();
+    let state = app.state::<SingBoxState>().inner().clone();
+    let vpn = current_vpn_snapshot(&state).await;
+
+    let status_text = if vpn.connected {
+        format!(
+            "Подключено · {}",
+            short_server_name(vpn.server_name.as_deref().unwrap_or("сервер"), 48)
+        )
+    } else {
+        "Отключено".to_string()
+    };
+
+    let status_item = MenuItem::with_id(app, "status", &status_text, false, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let connect_label = if vpn.connected { "Отключиться" } else { "Подключиться" };
+    let toggle_item = MenuItem::with_id(app, "toggle_connect", connect_label, true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+
+    // Profile submenu
+    let profile_label = format!(
+        "Профиль: {}",
+        short_server_name(vpn.server_name.as_deref().unwrap_or("не выбран"), 36)
+    );
+    let profile_sub = Submenu::with_id(app, "profile_menu", &profile_label, true)
+        .map_err(|e| e.to_string())?;
+    if store.servers.is_empty() {
+        let empty = MenuItem::with_id(app, "profile_empty", "Нет серверов", false, None::<&str>)
+            .map_err(|e| e.to_string())?;
+        profile_sub.append(&empty).map_err(|e| e.to_string())?;
+    } else {
+        // Show a reasonable number to keep menu usable
+        let max = 30usize;
+        for server in store.servers.iter().take(max) {
+            let label = format!("{} {}  ·  {}", server.flag, short_server_name(&server.name, 42), server.protocol);
+            let checked = vpn.server_id.as_deref() == Some(&server.id);
+            let item = CheckMenuItem::with_id(
+                app,
+                format!("profile:{}", server.id),
+                &label,
+                true,
+                checked,
+                None::<&str>,
+            ).map_err(|e| e.to_string())?;
+            profile_sub.append(&item).map_err(|e| e.to_string())?;
+        }
+        if store.servers.len() > max {
+            let more = MenuItem::with_id(app, "profile_more", &format!("… и ещё {}", store.servers.len() - max), false, None::<&str>)
+                .map_err(|e| e.to_string())?;
+            profile_sub.append(&more).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Routing submenu
+    let routing_sub = Submenu::with_id(
+        app,
+        "routing_menu",
+        &format!("Маршрутизация: {}", routing_label(&routes.mode)),
+        true,
+    ).map_err(|e| e.to_string())?;
+    let routing_items = [
+        ("route:all_proxy", "Весь трафик", RoutingMode::AllProxy),
+        ("route:bypass_ru", "Обход РФ и локальных сетей", RoutingMode::BypassRu),
+        ("route:only_list_proxy", "Только список через VPN", RoutingMode::OnlyListProxy),
+    ];
+    for (id, label, mode) in routing_items {
+        let item = CheckMenuItem::with_id(app, id, label, true, routes.mode == mode, None::<&str>)
+            .map_err(|e| e.to_string())?;
+        routing_sub.append(&item).map_err(|e| e.to_string())?;
+    }
+
+    let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+
+    let current_mode = vpn.mode.clone().unwrap_or_else(|| settings.last_mode.clone().unwrap_or_else(|| "system".to_string()));
+    let system_proxy_item = CheckMenuItem::with_id(
+        app,
+        "mode:system",
+        "Системный прокси",
+        true,
+        current_mode == "system",
+        None::<&str>,
+    ).map_err(|e| e.to_string())?;
+    let tun_item = CheckMenuItem::with_id(
+        app,
+        "mode:tun",
+        "Режим TUN",
+        true,
+        current_mode == "tun",
+        None::<&str>,
+    ).map_err(|e| e.to_string())?;
+
+    let refresh_item = MenuItem::with_id(app, "refresh_subs", "Обновить подписки сейчас", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let show_item = MenuItem::with_id(app, "show", "Показать окно", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+
+    let menu = Menu::with_items(app, &[
+        &status_item,
+        &toggle_item,
+        &sep1,
+        &profile_sub,
+        &routing_sub,
+        &sep2,
+        &system_proxy_item,
+        &tun_item,
+        &sep3,
+        &refresh_item,
+        &show_item,
+        &quit_item,
+    ]).map_err(|e| e.to_string())?;
+
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+        set_tray_tooltip(app, vpn.connected, vpn.server_name.as_deref());
+    }
+    Ok(())
+}
+
+async fn handle_tray_menu_event(app: &tauri::AppHandle, id: &str) {
+    let state = app.state::<SingBoxState>().inner().clone();
+    let tray_state = app.state::<TrayState>().inner().clone();
+
+    match id {
+        "show" => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }
+        "quit" => {
+            tray_state.request_exit();
+            let app_handle = app.clone();
+            // ExitRequested handler will stop sing-box and allow exit.
+            app_handle.exit(0);
+        }
+        "toggle_connect" => {
+            let vpn = current_vpn_snapshot(&state).await;
+            if vpn.connected {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = disconnect_vpn_internal(&app_handle, &state).await;
+                    let _ = rebuild_tray_menu(&app_handle).await;
+                });
+            } else {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = connect_last_or_first(&app_handle, &state).await;
+                    let _ = rebuild_tray_menu(&app_handle).await;
+                });
+            }
+        }
+        "refresh_subs" => {
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match refresh_all_subscriptions_core(&app_handle).await {
+                    Ok(_) => { let _ = rebuild_tray_menu(&app_handle).await; }
+                    Err(e) => {
+                        emit_log(&app_handle, "ERROR", "app", format!("Ошибка обновления подписок: {e}"));
+                        let _ = rebuild_tray_menu(&app_handle).await;
+                    }
+                }
+            });
+        }
+        _ if id.starts_with("profile:") => {
+            let server_id = id.trim_start_matches("profile:").to_string();
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = connect_server_by_id(&app_handle, &state, &server_id).await {
+                    emit_log(&app_handle, "ERROR", "app", format!("Не удалось переключить сервер: {e}"));
+                }
+                let _ = rebuild_tray_menu(&app_handle).await;
+            });
+        }
+        _ if id.starts_with("route:") => {
+            let route = id.trim_start_matches("route:").to_string();
+            let mode = match route.as_str() {
+                "all_proxy" => RoutingMode::AllProxy,
+                "bypass_ru" => RoutingMode::BypassRu,
+                "only_list_proxy" => RoutingMode::OnlyListProxy,
+                _ => return,
+            };
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut settings = load_route_settings(&app_handle).unwrap_or_default();
+                settings.mode = mode;
+                if let Err(e) = save_route_settings(&app_handle, &settings) {
+                    emit_log(&app_handle, "ERROR", "app", format!("Не удалось сохранить маршрут: {e}"));
+                    return;
+                }
+                let _ = app_handle.emit("route-settings-changed", settings.clone());
+                emit_log(&app_handle, "INFO", "app", "Режим маршрутизации изменён из трея");
+                // restart if running
+                let (active_server, active_mode) = {
+                    let guard = state.0.lock().await;
+                    (guard.active_server.clone(), guard.active_mode.clone())
+                };
+                if let (Some(server), Some(m)) = (active_server, active_mode) {
+                    let _ = start_singbox(&app_handle, &state, &server, &m).await;
+                }
+                let _ = rebuild_tray_menu(&app_handle).await;
+            });
+        }
+        _ if id.starts_with("mode:") => {
+            let new_mode = id.trim_start_matches("mode:").to_string();
+            if new_mode != "tun" && new_mode != "system" { return; }
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut app_settings = load_settings(&app_handle).unwrap_or_default();
+                app_settings.last_mode = Some(new_mode.clone());
+                let _ = save_settings_file(&app_handle, &app_settings);
+                let (active_server, _active_mode) = {
+                    let guard = state.0.lock().await;
+                    (guard.active_server.clone(), guard.active_mode.clone())
+                };
+                if let Some(server) = active_server {
+                    if let Err(e) = start_singbox(&app_handle, &state, &server, &new_mode).await {
+                        emit_log(&app_handle, "ERROR", "app", format!("Не удалось переключить режим: {e}"));
+                    }
+                } else {
+                    // just persist preference; no active connection
+                    let _ = app_handle.emit("vpn-status-changed", VpnStatusPayload {
+                        connected: false,
+                        server_id: app_settings.last_server_id.clone(),
+                        server_name: None,
+                        mode: Some(new_mode),
+                    });
+                }
+                let _ = rebuild_tray_menu(&app_handle).await;
+            });
+        }
+        _ => {}
+    }
+}
+
+async fn disconnect_vpn_internal(app: &tauri::AppHandle, state: &SingBoxState) -> Result<(), String> {
+    terminate_child(state, app).await?;
+    let mut guard = state.0.lock().await;
+    guard.active_server = None;
+    guard.active_mode = None;
+    drop(guard);
+    emit_vpn_status(app, false, None, load_settings(app).ok().and_then(|s| s.last_mode).as_deref());
+    Ok(())
+}
+
+async fn connect_last_or_first(app: &tauri::AppHandle, state: &SingBoxState) -> Result<(), String> {
+    let store = load_store(app)?;
+    let settings = load_settings(app)?;
+    let server = settings.last_server_id.as_ref()
+        .and_then(|id| store.servers.iter().find(|s| &s.id == id).cloned())
+        .or_else(|| store.servers.first().cloned())
+        .ok_or_else(|| "Нет доступных серверов".to_string())?;
+    let mode = settings.last_mode.clone().unwrap_or_else(|| "system".to_string());
+    start_singbox(app, state, &server, &mode).await
+}
+
+async fn connect_server_by_id(app: &tauri::AppHandle, state: &SingBoxState, server_id: &str) -> Result<(), String> {
+    let store = load_store(app)?;
+    let server = store.servers.iter().find(|s| s.id == server_id).cloned()
+        .ok_or_else(|| "Сервер не найден".to_string())?;
+    let settings = load_settings(app)?;
+    let mode = {
+        let guard = state.0.lock().await;
+        guard.active_mode.clone().or(settings.last_mode.clone()).unwrap_or_else(|| "system".to_string())
+    };
+    start_singbox(app, state, &server, &mode).await
 }
 
 async fn start_singbox(
@@ -2488,27 +3008,42 @@ async fn start_singbox(
 
     let mut used_pkexec = false;
     let mut pid_file: Option<PathBuf> = None;
+    let singbox_bin = resolve_singbox_binary();
 
     let mut child = if mode == "tun" && !is_root() {
-        // pkexec is required to grant CAP_NET_ADMIN for TUN on Linux.
-        let pid_path = pid_file_path_for(app)?;
-        let _ = fs::remove_file(&pid_path);
-        let script = r#"echo $$ > "$2"; exec /usr/bin/sing-box run -c "$1""#;
-        let mut cmd = Command::new("pkexec");
-        cmd.arg("sh")
-            .arg("-c")
-            .arg(script)
-            .arg("throne-singbox")
-            .arg(&config_path)
-            .arg(&pid_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        used_pkexec = true;
-        pid_file = Some(pid_path);
-        cmd.spawn().map_err(|e| format!("Не удалось запустить sing-box через pkexec: {e}"))?
+        if singbox_has_tun_capabilities() {
+            emit_log(app, "INFO", "app", format!("cap_net_admin обнаружен у sing-box ({}) — запуск без pkexec", singbox_bin));
+            let mut cmd = Command::new(&singbox_bin);
+            cmd.arg("run")
+                .arg("-c")
+                .arg(&config_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd.spawn().map_err(|e| format!("Не удалось запустить sing-box: {e}"))?
+        } else {
+            // pkexec is required to grant CAP_NET_ADMIN for TUN on Linux when caps are not set.
+            emit_log(app, "WARN", "app", "cap_net_admin не найден — используется pkexec (fallback)");
+            let pid_path = pid_file_path_for(app)?;
+            let _ = fs::remove_file(&pid_path);
+            let script = r#"echo $$ > "$3"; exec "$1" run -c "$2""#;
+            let mut cmd = Command::new("pkexec");
+            cmd.arg("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("throne-singbox")
+                .arg(&singbox_bin)
+                .arg(&config_path)
+                .arg(&pid_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            used_pkexec = true;
+            pid_file = Some(pid_path);
+            cmd.spawn().map_err(|e| format!("Не удалось запустить sing-box через pkexec: {e}"))?
+        }
     } else {
-        let mut cmd = Command::new("/usr/bin/sing-box");
+        let mut cmd = Command::new(&singbox_bin);
         cmd.arg("run")
             .arg("-c")
             .arg(&config_path)
@@ -2552,7 +3087,10 @@ async fn start_singbox(
                         let _ = fs::remove_file(pid_path);
                     }
                     let _ = guard.config_path.take();
+                    emit_vpn_status(&app_for_wait, false, None, None);
                     let _ = app_for_wait.emit("singbox-exited", serde_json::json!({"exited": true}));
+                    let app_for_tray = app_for_wait.clone();
+                    tauri::async_runtime::spawn(async move { let _ = rebuild_tray_menu(&app_for_tray).await; });
                     return;
                 }
                 Ok(None) => {
@@ -2568,7 +3106,10 @@ async fn start_singbox(
                         let _ = fs::remove_file(pid_path);
                     }
                     let _ = guard.config_path.take();
+                    emit_vpn_status(&app_for_wait, false, None, None);
                     let _ = app_for_wait.emit("singbox-exited", serde_json::json!({"exited": true}));
+                    let app_for_tray = app_for_wait.clone();
+                    tauri::async_runtime::spawn(async move { let _ = rebuild_tray_menu(&app_for_tray).await; });
                     return;
                 }
             }
@@ -2586,8 +3127,14 @@ async fn start_singbox(
     }
 
     app_settings.last_server_id = Some(server.id.clone());
-    app_settings.last_mode = Some(mode);
+    app_settings.last_mode = Some(mode.clone());
     let _ = save_settings_file(app, &app_settings);
+
+    emit_vpn_status(app, true, Some(server), Some(&mode));
+    let app_for_tray = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = rebuild_tray_menu(&app_for_tray).await;
+    });
     Ok(())
 }
 
@@ -2598,15 +3145,15 @@ async fn connect_server(
     server: Server,
     mode: String,
 ) -> Result<(), String> {
-    start_singbox(&app, state.inner(), &server, &mode).await
+    start_singbox(&app, state.inner(), &server, &mode).await?;
+    let _ = rebuild_tray_menu(&app).await;
+    Ok(())
 }
 
 #[tauri::command]
 async fn disconnect_server(app: tauri::AppHandle, state: tauri::State<'_, SingBoxState>) -> Result<(), String> {
-    terminate_child(&state, &app).await?;
-    let mut guard = state.0.lock().await;
-    guard.active_server = None;
-    guard.active_mode = None;
+    disconnect_vpn_internal(&app, state.inner()).await?;
+    let _ = rebuild_tray_menu(&app).await;
     Ok(())
 }
 
@@ -2624,6 +3171,7 @@ async fn save_route_settings_cmd(
     let normalized = normalize_route_settings(settings);
     save_route_settings(&app, &normalized)?;
     emit_log(&app, "INFO", "app", "Настройки маршрутизации сохранены");
+    let _ = app.emit("route-settings-changed", normalized.clone());
 
     // If VPN is already running, restart sing-box with the updated config automatically.
     let (active_server, active_mode) = {
@@ -2634,7 +3182,7 @@ async fn save_route_settings_cmd(
         emit_log(&app, "INFO", "app", "Перезапуск sing-box для применения новых правил маршрутизации");
         start_singbox(&app, state.inner(), &server, &mode).await?;
     }
-
+    let _ = rebuild_tray_menu(&app).await;
     Ok(normalized)
 }
 
@@ -2655,6 +3203,61 @@ fn save_settings(app: tauri::AppHandle, mut settings: AppSettings) -> Result<App
 #[tauri::command]
 fn get_system_palette(app: tauri::AppHandle) -> Result<PalettePayload, String> {
     Ok(load_system_palette(&app))
+}
+
+#[tauri::command]
+fn get_tun_capability_status() -> bool {
+    singbox_has_tun_capabilities()
+}
+
+#[tauri::command]
+async fn grant_tun_capabilities() -> Result<bool, String> {
+    // One pkexec prompt: set cap_net_admin on sing-box AND install a polkit rule
+    // allowing systemd-resolved D-Bus calls for wheel users without password prompts.
+    // This is needed because sing-box (running as normal user with caps) talks to
+    // org.freedesktop.resolve1 over D-Bus when systemd-resolved is active.
+    //
+    // IMPORTANT: pass the resolved absolute binary path to setcap (and later getcap),
+    // and do NOT rely on reading /etc/polkit-1/rules.d from the normal user (mode 700).
+    let bin = resolve_singbox_binary();
+    let script = r#"set -e
+BIN="$1"
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+  echo "sing-box binary not found" >&2
+  exit 1
+fi
+/usr/bin/setcap cap_net_admin,cap_net_bind_service=+ep "$BIN" 2>/dev/null || setcap cap_net_admin,cap_net_bind_service=+ep "$BIN"
+mkdir -p /etc/polkit-1/rules.d
+cat > /etc/polkit-1/rules.d/50-sing-box-resolved.rules <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.resolve1.") == 0 && subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+chmod 0644 /etc/polkit-1/rules.d/50-sing-box-resolved.rules
+"#;
+    let status = Command::new("pkexec")
+        .arg("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("kite-grant-tun")
+        .arg(&bin)
+        .status()
+        .await
+        .map_err(|e| format!("Не удалось запустить pkexec: {e}"))?;
+    if !status.success() {
+        return Err("Команда настройки прав TUN не выполнена (отказано или ошибка pkexec)".to_string());
+    }
+    // Verify via getcap on the same absolute path.
+    Ok(singbox_has_tun_capabilities())
+}
+
+#[tauri::command]
+async fn refresh_all_subscriptions(app: tauri::AppHandle) -> Result<StoreSnapshot, String> {
+    let snap = refresh_all_subscriptions_core(&app).await?;
+    let _ = rebuild_tray_menu(&app).await;
+    Ok(snap)
 }
 
 fn emit_palette_event(app: &tauri::AppHandle) {
@@ -2772,6 +3375,7 @@ async fn add_subscription(app: tauri::AppHandle, name: String, url: String) -> R
     store.subscriptions.push(subscription);
     store.servers.extend(servers);
     save_store(&app, &store)?;
+    let _ = rebuild_tray_menu(&app).await;
     Ok(snapshot(store))
 }
 
@@ -2804,6 +3408,7 @@ async fn refresh_subscription(app: tauri::AppHandle, id: String) -> Result<Store
             store.subscriptions[idx].last_error = None;
             store.servers.extend(servers);
             save_store(&app, &store)?;
+            let _ = rebuild_tray_menu(&app).await;
             Ok(snapshot(store))
         }
         Err(e) => {
@@ -2816,7 +3421,7 @@ async fn refresh_subscription(app: tauri::AppHandle, id: String) -> Result<Store
 }
 
 #[tauri::command]
-fn remove_subscription(app: tauri::AppHandle, id: String) -> Result<StoreSnapshot, String> {
+async fn remove_subscription(app: tauri::AppHandle, id: String) -> Result<StoreSnapshot, String> {
     let mut store = load_store(&app)?;
     let before = store.subscriptions.len();
     store.subscriptions.retain(|s| s.id != id);
@@ -2825,11 +3430,12 @@ fn remove_subscription(app: tauri::AppHandle, id: String) -> Result<StoreSnapsho
     }
     store.servers.retain(|s| s.subscription_id.as_deref() != Some(&id));
     save_store(&app, &store)?;
+    let _ = rebuild_tray_menu(&app).await;
     Ok(snapshot(store))
 }
 
 #[tauri::command]
-fn import_link(app: tauri::AppHandle, link: String, name: Option<String>) -> Result<StoreSnapshot, String> {
+async fn import_link(app: tauri::AppHandle, link: String, name: Option<String>) -> Result<StoreSnapshot, String> {
     let link = link.trim().to_string();
     if link.is_empty() {
         return Err("Ссылка пустая".to_string());
@@ -2863,11 +3469,12 @@ fn import_link(app: tauri::AppHandle, link: String, name: Option<String>) -> Res
         return Err("Эти серверы уже есть в списке".to_string());
     }
     save_store(&app, &store)?;
+    let _ = rebuild_tray_menu(&app).await;
     Ok(snapshot(store))
 }
 
 #[tauri::command]
-fn remove_server(app: tauri::AppHandle, id: String) -> Result<StoreSnapshot, String> {
+async fn remove_server(app: tauri::AppHandle, id: String) -> Result<StoreSnapshot, String> {
     let mut store = load_store(&app)?;
     let before = store.servers.len();
     store.servers.retain(|s| s.id != id);
@@ -2879,7 +3486,31 @@ fn remove_server(app: tauri::AppHandle, id: String) -> Result<StoreSnapshot, Str
         sub.server_count = store.servers.iter().filter(|s| s.subscription_id.as_deref() == Some(&sub.id)).count();
     }
     save_store(&app, &store)?;
+    let _ = rebuild_tray_menu(&app).await;
     Ok(snapshot(store))
+}
+
+fn start_subscription_auto_update(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3 * 60 * 60));
+        // first tick completes immediately; skip it so we don't refresh right on startup
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let settings = load_settings(&app).unwrap_or_default();
+            if !settings.auto_update_subscriptions {
+                continue;
+            }
+            emit_log(&app, "INFO", "app", "Фоновое обновление подписок (раз в 3 часа)...");
+            match refresh_all_subscriptions_core(&app).await {
+                Ok(_) => { let _ = rebuild_tray_menu(&app).await; }
+                Err(e) => {
+                    emit_log(&app, "ERROR", "app", format!("Фоновое обновление подписок не удалось: {e}"));
+                    let _ = rebuild_tray_menu(&app).await;
+                }
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2888,37 +3519,32 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(SingBoxState::default())
+        .manage(TrayState::default())
         .setup(|app| {
             start_theme_watcher(app.handle().clone());
-            let show = MenuItem::with_id(app, "show", "Показать Kite", true, None::<&str>)?;
+            start_subscription_auto_update(app.handle().clone());
+
+            let status = MenuItem::with_id(app, "status", "Отключено", false, None::<&str>)?;
+            let toggle = MenuItem::with_id(app, "toggle_connect", "Подключиться", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let show = MenuItem::with_id(app, "show", "Показать окно", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&status, &toggle, &sep1, &show, &quit])?;
 
             let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))
                 .expect("failed to load tray icon");
 
             TrayIconBuilder::with_id("main-tray")
                 .icon(tray_icon)
-                .tooltip("Kite")
+                .tooltip("Kite — отключено")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "quit" => {
-                        let app_handle = app.clone();
-                        let state = app.state::<SingBoxState>().inner().clone();
-                        tauri::async_runtime::block_on(async move {
-                            let _ = terminate_child(&state, &app_handle).await;
-                        });
-                        app.exit(0);
-                    }
-                    _ => {}
+                .on_menu_event(|app, event| {
+                    let id = event.id.as_ref().to_string();
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        handle_tray_menu_event(&app_handle, &id).await;
+                    });
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -2937,6 +3563,12 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // Build full dynamic menu after window/app state is ready.
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = rebuild_tray_menu(&app_handle).await;
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2944,6 +3576,7 @@ pub fn run() {
             get_store,
             add_subscription,
             refresh_subscription,
+            refresh_all_subscriptions,
             remove_subscription,
             import_link,
             remove_server,
@@ -2953,19 +3586,36 @@ pub fn run() {
             save_route_settings_cmd,
             get_settings,
             save_settings,
-            get_system_palette
+            get_system_palette,
+            get_tun_capability_status,
+            grant_tun_capabilities
         ])
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                let app = window.app_handle().clone();
-                let state = app.state::<SingBoxState>().inner().clone();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                let tray_state = app_handle.state::<TrayState>().inner().clone();
+                if !tray_state.is_exit_allowed() {
+                    // Prevent app exit when the last window is hidden to tray (Linux/WebKitGTK behavior).
+                    api.prevent_exit();
+                    return;
+                }
+                // Explicit exit requested (tray "Выход") - ensure sing-box is stopped.
+                let state = app_handle.state::<SingBoxState>().inner().clone();
+                let app = app_handle.clone();
                 tauri::async_runtime::block_on(async move {
                     let _ = terminate_child(&state, &app).await;
                 });
+                // allow exit to proceed
+                let _ = code;
             }
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        });
 }
 
 #[cfg(test)]
