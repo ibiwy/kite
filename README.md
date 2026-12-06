@@ -19,8 +19,17 @@
 **Kite** — нативная графическая оболочка поверх ядра `sing-box` для Linux (Wayland / Hyprland / X11), написанная на **Rust (Tauri v2)** и **TypeScript (React)**. Приложение следует принципам **Material Design 3** и умеет в реальном времени подстраивать свою цветовую палитру под окружение пользователя (включая нативную синхронизацию с **Noctalia Shell**).
 
 <div align="center">
-  <img src="docs/preview.png" alt="Kite UI Preview" width="850" />
+  <img src="docs/preview-main.png" alt="Kite Главный экран" width="850" />
 </div>
+
+<details>
+  <summary><strong>📸 Ещё скриншоты (Маршруты и системный трей)</strong></summary>
+  <br />
+  <div align="center">
+    <img src="docs/preview-routes.png" alt="Kite Маршруты" width="420" />
+    <img src="docs/preview-tray.png" alt="Kite Системный трей" width="420" />
+  </div>
+</details>
 
 ## ✨ Возможности
 
