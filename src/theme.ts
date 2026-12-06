@@ -137,23 +137,28 @@ export function normalizeHex(input: string | null | undefined, fallback = "#A8C7
 export function applyTheme(settings: ThemeSettings, palette?: PalettePayload | null) {
   const dark = resolveDark(settings.mode);
   const seed = normalizeHex(palette?.seedColor || settings.seedColor, settings.seedColor);
+  const generated = schemeFromGenerated(dark, seed);
 
-  // If palette provides a ready scheme for the active mode, use it directly.
+  // Prefer the ready scheme from Noctalia, but fill any roles it does not provide
+  // (community palettes are often partial) from the seed-generated MD3 scheme.
   const ready = dark ? palette?.dark : palette?.light;
-  if (ready && Object.keys(ready).length > 0) {
-    applyTokens(ready, dark);
-    return { dark, seed };
-  }
-
-  // If palette provides only one scheme, use it when it matches; otherwise generate.
   const other = dark ? palette?.light : palette?.dark;
-  if (ready == null && other && Object.keys(other).length > 0) {
-    // Only one variant provided: apply it as-is (better than ignoring Noctalia output).
-    applyTokens(other, dark);
+  const overrides = ready && Object.keys(ready).length > 0
+    ? ready
+    : other && Object.keys(other).length > 0
+      ? other
+      : null;
+
+  if (overrides) {
+    const tokens = { ...generated };
+    for (const [name, value] of Object.entries(overrides)) {
+      const hex = toHex(value);
+      if (hex) tokens[name] = hex;
+    }
+    applyTokens(tokens, dark);
     return { dark, seed };
   }
 
-  const tokens = schemeFromGenerated(dark, seed);
-  applyTokens(tokens, dark);
+  applyTokens(generated, dark);
   return { dark, seed };
 }

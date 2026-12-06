@@ -1425,7 +1425,6 @@ function SettingsScreen({
   isConnected,
   onChange,
   onSave,
-  onInstallNoctaliaTemplate,
   onRefreshPalette,
 }: {
   settings: AppSettings;
@@ -1437,7 +1436,6 @@ function SettingsScreen({
   isConnected: boolean;
   onChange: (next: AppSettings) => void;
   onSave: () => void;
-  onInstallNoctaliaTemplate: () => void;
   onRefreshPalette: () => void;
 }) {
   const modeOptions: { id: ThemeMode; label: string }[] = [
@@ -1484,7 +1482,8 @@ function SettingsScreen({
               <div>
                 <h2 className="text-lg font-semibold text-on-surface">Внешний вид и Material You</h2>
                 <p className="mt-1 text-sm text-on-surface-variant">
-                  Цвета берутся из Noctalia/системы или генерируются из seed-цвета (Material Color Utilities).
+                  Kite читает живую палитру Noctalia Shell напрямую (GTK, Kitty или community) и обновляется автоматически.
+                  Seed-цвет используется для ручного режима и как fallback.
                 </p>
               </div>
               <button
@@ -1521,22 +1520,9 @@ function SettingsScreen({
                     Свой цвет (Seed Color)
                   </button>
                 </div>
-                <p className="mt-2 text-xs text-on-surface-variant">
+                <p className="mt-2 break-words text-xs text-on-surface-variant">
                   Текущий источник: {palette?.source ? palette.source : "по умолчанию"}
                 </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  onClick={onInstallNoctaliaTemplate}
-                  className="inline-flex items-center gap-2 rounded-full bg-surface-container-high px-4 py-2.5 text-sm font-medium text-on-surface ring-1 ring-outline-variant/20 transition-colors hover:bg-surface-bright"
-                >
-                  <Download className="h-4 w-4" />
-                  Создать шаблон для Noctalia
-                </button>
-                <span className="text-xs text-on-surface-variant">
-                  Создаст шаблон в ~/.config/noctalia/templates/kite.json и стартовый ~/.config/kite/theme.json
-                </span>
               </div>
 
               <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1fr_auto]">
@@ -2189,19 +2175,6 @@ export default function App() {
     }
   };
 
-  const handleInstallNoctaliaTemplate = async () => {
-    setSettingsError(null);
-    setSettingsNotice(null);
-    try {
-      const path = await invoke<string>("install_noctalia_template");
-      const p = await invoke<PalettePayload>("get_system_palette").catch(() => null);
-      if (p) setPalette(p);
-      setSettingsNotice(`Шаблон Noctalia создан: ${path}`);
-    } catch (err) {
-      setSettingsError(friendlyError(err));
-    }
-  };
-
   const handleRefreshPalette = async () => {
     try {
       const p = await invoke<PalettePayload>("get_system_palette");
@@ -2338,7 +2311,6 @@ export default function App() {
                 setAppSettings(next);
               }}
               onSave={() => void handleSaveSettings()}
-              onInstallNoctaliaTemplate={() => void handleInstallNoctaliaTemplate()}
               onRefreshPalette={() => void handleRefreshPalette()}
             />
           )}

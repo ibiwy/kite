@@ -2,9 +2,9 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -261,6 +261,113 @@ pub struct PalettePayload {
     pub source: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct NoctaliaThemeConfig {
+    source: Option<String>,
+    community_palette: Option<String>,
+    builtin: Option<String>,
+    mode: Option<String>,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\\' if in_double && !escaped => {
+                escaped = true;
+                continue;
+            }
+            '"' if !in_single && !escaped => in_double = !in_double,
+            '\'' if !in_double && !escaped => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+        escaped = false;
+    }
+    line
+}
+
+fn parse_toml_scalar(value: &str) -> String {
+    let value = value.trim().trim_end_matches(',').trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
+        {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn parse_noctalia_theme_config_data(data: &str) -> NoctaliaThemeConfig {
+    let mut config = NoctaliaThemeConfig::default();
+    let mut in_theme_section = false;
+
+    for raw_line in data.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_theme_section = line == "[theme]";
+            continue;
+        }
+        if !in_theme_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = parse_toml_scalar(value);
+        match key {
+            "source" => config.source = Some(value),
+            "community_palette" => config.community_palette = Some(value),
+            "builtin" => config.builtin = Some(value),
+            "mode" => config.mode = Some(value),
+            _ => {}
+        }
+    }
+
+    config
+}
+
+fn read_noctalia_theme_config() -> Option<NoctaliaThemeConfig> {
+    let home = dirs::home_dir()?;
+    let mut candidates = vec![home.join(".local/state/noctalia/settings.toml")];
+    if let Some(config_dir) = dirs::config_dir() {
+        candidates.push(config_dir.join("noctalia/config.toml"));
+    }
+
+    for path in candidates {
+        let Ok(data) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let config = parse_noctalia_theme_config_data(&data);
+        if config.source.is_some() || config.community_palette.is_some() || config.mode.is_some() {
+            return Some(config);
+        }
+    }
+
+    None
+}
+
+fn compact_home_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(stripped) = path.strip_prefix(&home) {
+            return format!("~/{}", stripped.display());
+        }
+    }
+    path.to_string_lossy().to_string()
+}
+
+fn noctalia_source_label(kind: &str, path: &Path) -> String {
+    format!("Noctalia ({}) · {}", kind, compact_home_path(path))
+}
+
 fn normalize_hex_color(input: &str) -> Option<String> {
     let s = input.trim().trim_matches('"').trim_matches('\'');
     let hex = s.strip_prefix('#').unwrap_or(s);
@@ -505,137 +612,658 @@ fn parse_palette_from_file(path: &PathBuf) -> Option<PalettePayload> {
     None
 }
 
-fn find_first_existing(paths: &[PathBuf]) -> Option<PathBuf> {
-    for p in paths {
-        if p.exists() && p.is_file() {
-            return Some(p.clone());
+fn resolve_community_palette_path(name: &str) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let dir = home.join(".local/state/noctalia/community-palettes");
+    if !dir.is_dir() {
+        return None;
+    }
+
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let raw = Path::new(name);
+
+    let mut candidates = Vec::new();
+    if raw.extension().is_some() {
+        candidates.push(dir.join(raw.file_name()?));
+    } else {
+        candidates.push(dir.join(format!("{name}.json")));
+        candidates.push(dir.join(format!("{name}.toml")));
+        candidates.push(dir.join(name));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-    None
+
+    let target = raw
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|| raw.to_string_lossy())
+        .to_lowercase();
+    fs::read_dir(&dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if !path.is_file() {
+            return None;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext != "json" && ext != "toml" {
+            return None;
+        }
+        let stem = path.file_stem()?.to_string_lossy().to_lowercase();
+        (stem == target).then_some(path)
+    })
 }
 
-fn scan_dir_for_palette(dir: &PathBuf, max_depth: usize) -> Option<PalettePayload> {
-    if !dir.exists() || !dir.is_dir() { return None; }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.clone(), 0)];
-    while let Some((cur, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&cur) else { continue; };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if depth < max_depth {
-                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-                    if ["colors", "color", "theme", "themes", "gtk", "hyprland", "waybar", "matugen", "material"].iter().any(|n| name.contains(n)) || depth == 0 {
-                        stack.push((path, depth + 1));
-                    }
-                }
+fn load_community_palette(name: &str) -> Option<PalettePayload> {
+    let path = resolve_community_palette_path(name)?;
+    let mut payload = parse_palette_from_file(&path)?;
+
+    if payload.seed_color.is_none() {
+        payload.seed_color = payload
+            .dark
+            .as_ref()
+            .and_then(|m| m.get("primary"))
+            .cloned()
+            .or_else(|| payload.light.as_ref().and_then(|m| m.get("primary")).cloned());
+    }
+    if payload.seed_color.is_none() && payload.dark.is_none() && payload.light.is_none() {
+        return None;
+    }
+
+    let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    payload.source = Some(noctalia_source_label(label, &path));
+    Some(payload)
+}
+
+fn normalize_css_name(name: &str) -> String {
+    name.trim()
+        .trim_start_matches('-')
+        .replace('_', "-")
+        .to_lowercase()
+}
+
+fn raw_palette_color(raw: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| raw.get(*key).cloned())
+}
+
+fn insert_palette_role(roles: &mut HashMap<String, String>, role: &str, color: Option<String>) {
+    if let Some(hex) = color {
+        roles.entry(role.to_string()).or_insert(hex);
+    }
+}
+
+fn gtk_roles_from_css(data: &str) -> HashMap<String, String> {
+    let mut raw: HashMap<String, String> = HashMap::new();
+
+    for raw_line in data.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("/*") || line.starts_with('*') {
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("@define-color") {
+            let rest = rest.trim();
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let Some(name) = parts.next() else {
                 continue;
+            };
+            let Some(value) = parts.next() else {
+                continue;
+            };
+            if let Some(hex) = extract_hex_from_text(value.trim().trim_end_matches(';')) {
+                raw.insert(normalize_css_name(name), hex);
             }
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-            let is_candidate = ["json", "toml", "css"].contains(&ext.as_str())
-                && ["color", "palette", "theme", "material", "matugen", "accent", "gtk", "hypr"].iter().any(|n| name.contains(n));
-            if is_candidate {
-                candidates.push(path);
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("--") {
+            let Some((name, value)) = rest.split_once(':') else {
+                continue;
+            };
+            if let Some(hex) = extract_hex_from_text(value.trim().trim_end_matches(';')) {
+                raw.insert(normalize_css_name(name), hex);
             }
         }
     }
-    // Prioritize likely files
-    candidates.sort_by_key(|p| {
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-        let mut score = 100i32;
-        if name.contains("material") { score -= 30; }
-        if name.contains("palette") { score -= 25; }
-        if name.contains("colors") { score -= 20; }
-        if name.contains("theme") { score -= 10; }
-        if name.ends_with(".json") { score -= 5; }
-        score
-    });
-    for p in candidates {
-        if let Some(mut payload) = parse_palette_from_file(&p) {
-            payload.source = Some(p.to_string_lossy().to_string());
+
+    let mut roles = HashMap::new();
+    insert_palette_role(
+        &mut roles,
+        "primary",
+        raw_palette_color(&raw, &["accent-bg-color", "accent-color", "theme-selected-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-primary",
+        raw_palette_color(&raw, &["accent-fg-color", "theme-selected-fg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface",
+        raw_palette_color(&raw, &["window-bg-color", "view-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-surface",
+        raw_palette_color(&raw, &["window-fg-color", "view-fg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container",
+        raw_palette_color(&raw, &["card-bg-color", "sidebar-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container-low",
+        raw_palette_color(&raw, &["headerbar-bg-color", "sidebar-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container-high",
+        raw_palette_color(&raw, &["popover-bg-color", "overview-bg-color", "card-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container-highest",
+        raw_palette_color(&raw, &["popover-bg-color", "overview-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container-lowest",
+        raw_palette_color(&raw, &["view-bg-color", "window-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-surface-variant",
+        raw_palette_color(&raw, &["card-fg-color", "popover-fg-color", "window-fg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "error",
+        raw_palette_color(&raw, &["error-bg-color", "destructive-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-error",
+        raw_palette_color(&raw, &["error-fg-color", "destructive-fg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "error-container",
+        raw_palette_color(&raw, &["error-bg-color", "destructive-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-error-container",
+        raw_palette_color(&raw, &["error-fg-color", "destructive-fg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "success",
+        raw_palette_color(&raw, &["success-color", "success-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-success",
+        raw_palette_color(&raw, &["success-fg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "success-container",
+        raw_palette_color(&raw, &["success-bg-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-success-container",
+        raw_palette_color(&raw, &["success-fg-color"]),
+    );
+
+    roles
+}
+
+fn import_target(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("@import")?.trim();
+    if let Some(start) = rest.find("url(") {
+        let after = rest[start + 4..].trim_start();
+        let quote = after.chars().next()?;
+        let target = if quote == '"' || quote == '\'' {
+            after[1..].split(quote).next()?
+        } else {
+            after.split(')').next()?
+        };
+        return Some(target.trim().to_string());
+    }
+    Some(
+        rest.trim_start_matches(['"', '\''])
+            .split(['"', '\'', ';', ' '])
+            .next()?
+            .trim()
+            .to_string(),
+    )
+}
+
+fn collect_gtk_css_files(
+    path: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) {
+    if depth > 3 {
+        return;
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(data) = fs::read_to_string(path) else {
+        return;
+    };
+
+    files.push(path.to_path_buf());
+
+    for raw_line in data.lines() {
+        let line = raw_line.trim();
+        let Some(target) = import_target(line) else {
+            continue;
+        };
+        if target.is_empty()
+            || target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with("data:")
+        {
+            continue;
+        }
+        let imported = path.parent().unwrap_or(Path::new("")).join(target);
+        if imported.is_file() {
+            collect_gtk_css_files(&imported, depth + 1, visited, files);
+        }
+    }
+}
+
+fn is_light_hex(hex: &str) -> bool {
+    let raw = hex.trim().trim_start_matches('#');
+    if raw.len() < 6 {
+        return false;
+    }
+    let channel = |slice: &str| u8::from_str_radix(slice, 16).unwrap_or(0) as f32 / 255.0;
+    let r = channel(&raw[0..2]);
+    let g = channel(&raw[2..4]);
+    let b = channel(&raw[4..6]);
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.5
+}
+
+fn palette_is_dark(roles: &HashMap<String, String>, mode: Option<&str>) -> bool {
+    match mode.map(|m| m.to_ascii_lowercase()).as_deref() {
+        Some("light") => false,
+        Some("dark") => true,
+        _ => {
+            let base = roles
+                .get("surface")
+                .or_else(|| roles.get("primary"))
+                .map(String::as_str)
+                .unwrap_or("#000000");
+            !is_light_hex(base)
+        }
+    }
+}
+
+fn load_gtk_file_palette(path: &Path, kind: &str, mode: Option<&str>) -> Option<PalettePayload> {
+    if !path.is_file() {
+        return None;
+    }
+
+    let mut visited = HashSet::new();
+    let mut files = Vec::new();
+    collect_gtk_css_files(path, 0, &mut visited, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+
+    let mut roles: HashMap<String, String> = HashMap::new();
+    let mut accent_path: Option<PathBuf> = None;
+
+    for file in files {
+        let Ok(data) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let file_roles = gtk_roles_from_css(&data);
+        if accent_path.is_none() && file_roles.contains_key("primary") {
+            accent_path = Some(file.clone());
+        }
+        for (role, hex) in file_roles {
+            roles.entry(role).or_insert(hex);
+        }
+    }
+
+    let seed = roles
+        .get("primary")
+        .cloned()
+        .or_else(|| roles.get("surface").cloned())?;
+    let dark = palette_is_dark(&roles, mode);
+    let source_path = accent_path.unwrap_or_else(|| path.to_path_buf());
+    let mut payload = PalettePayload {
+        seed_color: Some(seed),
+        dark: None,
+        light: None,
+        source: Some(noctalia_source_label(kind, &source_path)),
+    };
+    if dark {
+        payload.dark = Some(roles);
+    } else {
+        payload.light = Some(roles);
+    }
+    Some(payload)
+}
+
+fn kitty_roles_from_raw(raw: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut roles = HashMap::new();
+    let color = |index: usize| raw.get(&format!("color{index}")).cloned();
+
+    insert_palette_role(
+        &mut roles,
+        "primary",
+        raw_palette_color(raw, &["color4", "selection-background", "cursor"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-primary",
+        raw_palette_color(raw, &["background", "cursor-text-color"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface",
+        raw_palette_color(raw, &["background", "color0"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-surface",
+        raw_palette_color(raw, &["foreground", "cursor", "color7"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container",
+        raw_palette_color(raw, &["selection-background", "color0"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container-low",
+        color(0).or_else(|| raw.get("background").cloned()),
+    );
+    insert_palette_role(
+        &mut roles,
+        "surface-container-high",
+        color(8).or_else(|| raw.get("selection-background").cloned()),
+    );
+    insert_palette_role(&mut roles, "surface-container-highest", color(8));
+    insert_palette_role(
+        &mut roles,
+        "surface-container-lowest",
+        raw.get("background").cloned(),
+    );
+    insert_palette_role(
+        &mut roles,
+        "on-surface-variant",
+        raw_palette_color(raw, &["color7", "foreground"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "outline",
+        raw_palette_color(raw, &["color8", "color7"]),
+    );
+    insert_palette_role(
+        &mut roles,
+        "outline-variant",
+        raw_palette_color(raw, &["color8", "color0"]),
+    );
+    insert_palette_role(&mut roles, "secondary", color(5).or_else(|| color(6)));
+    insert_palette_role(
+        &mut roles,
+        "on-secondary",
+        raw.get("background").cloned(),
+    );
+    insert_palette_role(&mut roles, "tertiary", color(6).or_else(|| color(5)));
+    insert_palette_role(
+        &mut roles,
+        "on-tertiary",
+        raw.get("background").cloned(),
+    );
+    insert_palette_role(&mut roles, "error", color(1));
+    insert_palette_role(
+        &mut roles,
+        "on-error",
+        raw.get("background").cloned(),
+    );
+    insert_palette_role(&mut roles, "error-container", color(9).or_else(|| color(1)));
+    insert_palette_role(
+        &mut roles,
+        "on-error-container",
+        raw.get("background").cloned(),
+    );
+    insert_palette_role(&mut roles, "success", color(2));
+    insert_palette_role(
+        &mut roles,
+        "on-success",
+        raw.get("background").cloned(),
+    );
+    insert_palette_role(&mut roles, "success-container", color(2));
+    insert_palette_role(
+        &mut roles,
+        "on-success-container",
+        raw.get("background").cloned(),
+    );
+
+    roles
+}
+
+fn collect_kitty_colors(
+    path: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    raw: &mut HashMap<String, String>,
+    accent_path: &mut Option<PathBuf>,
+) {
+    if depth > 2 {
+        return;
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(data) = fs::read_to_string(path) else {
+        return;
+    };
+
+    for raw_line in data.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let value = parts.next().unwrap_or("").trim();
+
+        if key.eq_ignore_ascii_case("include") {
+            let target = value.trim_matches('"').trim_matches('\'');
+            if target.is_empty()
+                || target.starts_with("http://")
+                || target.starts_with("https://")
+            {
+                continue;
+            }
+            let include_path = path.parent().unwrap_or(Path::new("")).join(target);
+            if include_path.is_file() {
+                collect_kitty_colors(&include_path, depth + 1, visited, raw, accent_path);
+            }
+            continue;
+        }
+
+        if let Some(hex) = normalize_hex_color(value) {
+            let normalized_key = normalize_css_name(key);
+            raw.entry(normalized_key.clone()).or_insert(hex);
+            if normalized_key == "color4" && accent_path.is_none() {
+                *accent_path = Some(path.to_path_buf());
+            }
+        }
+    }
+}
+
+fn load_kitty_palette(path: &Path, mode: Option<&str>) -> Option<PalettePayload> {
+    if !path.is_file() {
+        return None;
+    }
+
+    let mut raw = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut accent_path = None;
+    collect_kitty_colors(path, 0, &mut visited, &mut raw, &mut accent_path);
+    if raw.is_empty() {
+        return None;
+    }
+
+    let roles = kitty_roles_from_raw(&raw);
+    let seed = roles
+        .get("primary")
+        .cloned()
+        .or_else(|| roles.get("surface").cloned())?;
+    let dark = palette_is_dark(&roles, mode);
+    let source_path = accent_path.unwrap_or_else(|| path.to_path_buf());
+    let mut payload = PalettePayload {
+        seed_color: Some(seed),
+        dark: None,
+        light: None,
+        source: Some(noctalia_source_label("kitty", &source_path)),
+    };
+    if dark {
+        payload.dark = Some(roles);
+    } else {
+        payload.light = Some(roles);
+    }
+    Some(payload)
+}
+
+fn load_noctalia_generated_palette(config: Option<&NoctaliaThemeConfig>) -> Option<PalettePayload> {
+    let config_dir = dirs::config_dir().or_else(|| dirs::home_dir().map(|h| h.join(".config")))?;
+    let mode = config.and_then(|c| c.mode.as_deref());
+
+    let gtk4_candidates = [
+        config_dir.join("gtk-4.0/gtk.css"),
+        config_dir.join("gtk-4.0/colors.css"),
+        config_dir.join("gtk-4.0/noctalia.css"),
+    ];
+    for path in gtk4_candidates {
+        if let Some(payload) = load_gtk_file_palette(&path, "gtk-4.0", mode) {
             return Some(payload);
         }
     }
+
+    let gtk3_candidates = [
+        config_dir.join("gtk-3.0/gtk.css"),
+        config_dir.join("gtk-3.0/colors.css"),
+        config_dir.join("gtk-3.0/noctalia.css"),
+    ];
+    for path in gtk3_candidates {
+        if let Some(payload) = load_gtk_file_palette(&path, "gtk-3.0", mode) {
+            return Some(payload);
+        }
+    }
+
+    let kitty_candidates = [
+        config_dir.join("kitty/themes/noctalia.conf"),
+        config_dir.join("kitty/kitty.conf"),
+    ];
+    for path in kitty_candidates {
+        if let Some(payload) = load_kitty_palette(&path, mode) {
+            return Some(payload);
+        }
+    }
+
     None
 }
 
+fn load_theme_json_override(app: &tauri::AppHandle) -> Option<PalettePayload> {
+    let path = theme_path(app).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    let data = fs::read_to_string(&path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let mut payload = parse_palette_from_file(&path)?;
+
+    if value.get("source").and_then(|v| v.as_str()) == Some("kite-starter") {
+        return None;
+    }
+
+    let has_schemes = payload
+        .dark
+        .as_ref()
+        .map(|m| !m.is_empty())
+        .unwrap_or(false)
+        || payload
+            .light
+            .as_ref()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+    let custom_seed = payload
+        .seed_color
+        .as_deref()
+        .map(|hex| normalize_hex_color(hex).as_deref() != Some("#A8C7FA"))
+        .unwrap_or(false);
+
+    if !has_schemes && !custom_seed {
+        return None;
+    }
+
+    payload.source = Some(format!(
+        "Kite (theme.json) · {}",
+        compact_home_path(&path)
+    ));
+    Some(payload)
+}
+
 fn load_system_palette(app: &tauri::AppHandle) -> PalettePayload {
-    // 1. ~/.config/kite/theme.json
-    if let Ok(p) = theme_path(app) {
-        if p.exists() {
-            if let Some(mut payload) = parse_palette_from_file(&p) {
-                payload.source = Some(p.to_string_lossy().to_string());
-                return payload;
+    let noctalia_config = read_noctalia_theme_config();
+
+    // Source 1a: an explicitly selected Noctalia community palette.
+    if let Some(config) = noctalia_config.as_ref() {
+        let source = config.source.as_deref().unwrap_or("");
+        if source.eq_ignore_ascii_case("community") {
+            if let Some(name) = config.community_palette.as_deref() {
+                if let Some(payload) = load_community_palette(name) {
+                    return payload;
+                }
             }
         }
     }
 
+    // Source 1b: files generated by Noctalia for GTK / Kitty.
+    if let Some(payload) = load_noctalia_generated_palette(noctalia_config.as_ref()) {
+        return payload;
+    }
+
+    // Source 2: a user-provided ~/.config/kite/theme.json with non-default colors.
+    if let Some(payload) = load_theme_json_override(app) {
+        return payload;
+    }
+
+    // Legacy fallback: pywal, if present.
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-
-    // 2. Noctalia files
-    let noctalia_roots = [
-        dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("noctalia"),
-        home.join(".local/state/noctalia"),
-    ];
-    let mut noctalia_direct_candidates: Vec<PathBuf> = Vec::new();
-    for root in &noctalia_roots {
-        noctalia_direct_candidates.extend([
-            root.join("colors.json"),
-            root.join("palette.json"),
-            root.join("theme.json"),
-            root.join("material.json"),
-            root.join("colors.toml"),
-            root.join("theme.toml"),
-            root.join("gtk.css"),
-            root.join("hyprland.conf"),
-            root.join("generated/gtk.css"),
-            root.join("generated/colors.css"),
-        ]);
-    }
-    // also common matugen/noctalia export locations
-    noctalia_direct_candidates.extend([
-        dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-4.0/gtk.css"),
-        dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-3.0/colors.css"),
-        dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-3.0/gtk.css"),
-    ]);
-
-    if let Some(p) = find_first_existing(&noctalia_direct_candidates) {
-        if let Some(mut payload) = parse_palette_from_file(&p) {
-            // only accept if it looks like a real palette/seed, not random css without accent
-            if payload.seed_color.is_some() || payload.dark.is_some() || payload.light.is_some() {
-                payload.source = Some(p.to_string_lossy().to_string());
-                return payload;
-            }
-        }
-    }
-    for root in &noctalia_roots {
-        if let Some(payload) = scan_dir_for_palette(root, 3) {
-            return payload;
-        }
-    }
-
-    // 3. GTK + pywal
-    let fallback_candidates = [
-        dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-4.0/gtk.css"),
-        dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-3.0/gtk.css"),
-        dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-3.0/colors.css"),
-        home.join(".cache/wal/colors.json"),
-    ];
-    for p in fallback_candidates {
-        if p.exists() {
-            if let Some(mut payload) = parse_palette_from_file(&p) {
-                payload.source = Some(p.to_string_lossy().to_string());
-                return payload;
-            }
-        }
+    let pywal = home.join(".cache/wal/colors.json");
+    if let Some(mut payload) = parse_palette_from_file(&pywal) {
+        payload.source = Some(format!("pywal · {}", compact_home_path(&pywal)));
+        return payload;
     }
 
     PalettePayload {
         seed_color: Some("#A8C7FA".to_string()),
         dark: None,
         light: None,
-        source: Some("default".to_string()),
+        source: Some("Kite (по умолчанию)".to_string()),
     }
 }
 
@@ -2046,28 +2674,37 @@ fn start_theme_watcher(app: tauri::AppHandle) {
         };
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
         let mut watch_paths: Vec<PathBuf> = vec![];
 
-        // Primary Kite theme file/dir
+        // Kite theme override and settings.
         if let Ok(base) = app_config_base(&app) {
-            watch_paths.push(base.clone());
+            watch_paths.push(base);
         }
-        // Noctalia locations
-        watch_paths.push(dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("noctalia"));
+        // Noctalia state/settings and community palettes.
         watch_paths.push(home.join(".local/state/noctalia"));
-        // GTK / pywal
-        watch_paths.push(dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-4.0"));
-        watch_paths.push(dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("gtk-3.0"));
+        watch_paths.push(config_dir.join("noctalia"));
+        // Noctalia-generated GTK themes (gtk.css imports noctalia.css, watch the dirs).
+        watch_paths.push(config_dir.join("gtk-4.0"));
+        watch_paths.push(config_dir.join("gtk-3.0"));
+        // Noctalia-generated Kitty theme.
+        watch_paths.push(config_dir.join("kitty/themes"));
+        watch_paths.push(config_dir.join("kitty/kitty.conf"));
+        // Legacy pywal fallback.
         watch_paths.push(home.join(".cache/wal"));
 
-        for p in &watch_paths {
-            if p.exists() {
-                let mode = if p.is_dir() { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
-                let _ = watcher.watch(p, mode);
+        for path in &watch_paths {
+            if path.exists() {
+                let mode = if path.is_dir() {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                let _ = watcher.watch(path, mode);
             }
         }
 
-        // Also poll occasionally as a fallback (some editors replace files atomically).
+        // Poll as a fallback for atomic file replacements and files created after startup.
         let app_poll = app.clone();
         tauri::async_runtime::spawn(async move {
             let mut last = String::new();
@@ -2083,46 +2720,15 @@ fn start_theme_watcher(app: tauri::AppHandle) {
         });
 
         while let Ok(event) = rx.recv() {
-            if let Ok(_e) = event {
-                emit_palette_event(&app);
+            if event.is_err() {
+                continue;
             }
+            // Noctalia updates several files at once; coalesce the burst into one refresh.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            while rx.try_recv().is_ok() {}
+            emit_palette_event(&app);
         }
     });
-}
-
-fn write_noctalia_template(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or_else(|| "Не удалось определить домашнюю директорию".to_string())?;
-    let tpl_dir = home.join(".config/noctalia/templates");
-    fs::create_dir_all(&tpl_dir).map_err(|e| format!("Не удалось создать каталог шаблонов Noctalia: {e}"))?;
-    let tpl_path = tpl_dir.join("kite.json");
-
-    let template = r#"{
-  "name": "Kite theme",
-  "description": "Material color export for Kite",
-  "output": "{{ config_dir }}/kite/theme.json",
-  "content": "{\n  \"seedColor\": \"{{ colors.primary.default.hex }}\",\n  \"dark\": {\n<* for name, value in colors *>\n    \"{{ name }}\": \"{{ value.dark.hex }}\"<* if not loop.is_last *>,<* endif *>\n<* endfor *>\n  },\n  \"light\": {\n<* for name, value in colors *>\n    \"{{ name }}\": \"{{ value.light.hex }}\"<* if not loop.is_last *>,<* endif *>\n<* endfor *>\n  }\n}\n"
-}
-"#;
-    fs::write(&tpl_path, template).map_err(|e| format!("Не удалось записать шаблон Noctalia: {e}"))?;
-
-    // Starter theme file so Kite has something to read immediately.
-    let theme_file = theme_path(app)?;
-    if !theme_file.exists() {
-        let starter = serde_json::json!({
-            "seedColor": "#A8C7FA",
-            "source": "kite-starter"
-        });
-        fs::write(&theme_file, serde_json::to_string_pretty(&starter).unwrap_or_else(|_| "{}".to_string()))
-            .map_err(|e| format!("Не удалось создать стартовый theme.json: {e}"))?;
-    }
-
-    Ok(tpl_path)
-}
-
-#[tauri::command]
-fn install_noctalia_template(app: tauri::AppHandle) -> Result<String, String> {
-    let path = write_noctalia_template(&app)?;
-    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -2347,8 +2953,7 @@ pub fn run() {
             save_route_settings_cmd,
             get_settings,
             save_settings,
-            get_system_palette,
-            install_noctalia_template
+            get_system_palette
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
@@ -2522,5 +3127,91 @@ mod tests {
         let body = "vless://uuid@se.example.com:443#Stockholm";
         let decoded = maybe_decode_subscription_payload(body);
         assert!(decoded.contains("vless://"));
+    }
+
+    #[test]
+    fn parses_noctalia_theme_section_only() {
+        let data = r#"
+config_version = 20
+[theme]
+mode = "dark"
+source = "community"
+community_palette = "Oxocarbon"
+builtin = "Catppuccin"
+
+[theme.templates]
+builtin_ids = [ "gtk3", "gtk4", "kitty" ]
+
+[widget.clock]
+source = "not-theme"
+"#;
+        let config = parse_noctalia_theme_config_data(data);
+        assert_eq!(config.mode.as_deref(), Some("dark"));
+        assert_eq!(config.source.as_deref(), Some("community"));
+        assert_eq!(config.community_palette.as_deref(), Some("Oxocarbon"));
+        assert_eq!(config.builtin.as_deref(), Some("Catppuccin"));
+    }
+
+    #[test]
+    fn extracts_material_roles_from_noctalia_gtk_css() {
+        let css = r#"
+@define-color accent_color #ffffff;
+@define-color accent_bg_color #ffffff;
+@define-color accent_fg_color #1b1b1b;
+@define-color window_bg_color #131313;
+@define-color window_fg_color #e2e2e2;
+@define-color card_bg_color #1f1f1f;
+@define-color error_bg_color #ffb4ab;
+:root {
+    --success-bg-color: #474747;
+    --success-fg-color: #e2e2e2;
+}
+"#;
+        let roles = gtk_roles_from_css(css);
+        assert_eq!(roles.get("primary").map(String::as_str), Some("#FFFFFF"));
+        assert_eq!(roles.get("on-primary").map(String::as_str), Some("#1B1B1B"));
+        assert_eq!(roles.get("surface").map(String::as_str), Some("#131313"));
+        assert_eq!(roles.get("on-surface").map(String::as_str), Some("#E2E2E2"));
+        assert_eq!(roles.get("surface-container").map(String::as_str), Some("#1F1F1F"));
+        assert_eq!(roles.get("error").map(String::as_str), Some("#FFB4AB"));
+        assert_eq!(roles.get("success-container").map(String::as_str), Some("#474747"));
+    }
+
+    #[test]
+    fn parses_noctalia_community_palette_schema() {
+        let value: serde_json::Value = serde_json::from_str(
+            r##"{
+                "version": 2,
+                "dark": { "primary": "#33b1ff", "surface": "#161616", "on_surface": "#f2f4f8" },
+                "light": { "primary": "#0f62fe", "surface": "#f2f4f8", "on_surface": "#161616" }
+            }"##,
+        )
+        .unwrap();
+        let payload = parse_kite_theme_json_value(&value).expect("community palette");
+        assert_eq!(
+            payload.dark.as_ref().and_then(|m| m.get("primary")).map(String::as_str),
+            Some("#33B1FF")
+        );
+        assert_eq!(
+            payload.dark.as_ref().and_then(|m| m.get("surface")).map(String::as_str),
+            Some("#161616")
+        );
+        assert_eq!(
+            payload.light.as_ref().and_then(|m| m.get("primary")).map(String::as_str),
+            Some("#0F62FE")
+        );
+    }
+
+    #[test]
+    fn reads_css_import_targets() {
+        assert_eq!(
+            import_target(r#"@import url("noctalia.css");"#).as_deref(),
+            Some("noctalia.css")
+        );
+        assert_eq!(
+            import_target("@import 'colors.css';").as_deref(),
+            Some("colors.css")
+        );
+        assert_eq!(import_target("@define-color accent_bg_color #ffffff;"), None);
     }
 }
