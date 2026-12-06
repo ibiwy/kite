@@ -23,7 +23,7 @@
 </div>
 
 <details>
-  <summary><strong>📸 Ещё скриншоты (Маршруты и системный трей)</strong></summary>
+  <summary><strong>📸 Ещё скриншоты (Настройки и системный трей)</strong></summary>
   <br />
   <div align="center">
     <img src="docs/preview-routes.png" alt="Kite Маршруты" width="420" />
